@@ -124,7 +124,7 @@ flowchart LR
 
 ## Создание поездки: `POST /trip/create`
 
-Контракт ниже подтверждён production-кодом на коммите [`07636bb`](https://github.com/anton415/share_trip/tree/07636bb) в рамках [issue #23](https://github.com/anton415/share_trip/issues/23). Успешная ветвь также подтверждена интеграционным тестом `TestServer_CreateTrip`.
+Контракт ниже подтверждён production-кодом на коммите [`07636bb`](https://github.com/anton415/share_trip/tree/07636bb) в рамках [issue #23](https://github.com/anton415/share_trip/issues/23). Граница API/service и механика валидации разобраны в [issue #24](https://github.com/anton415/share_trip/issues/24). Успешная ветвь также подтверждена интеграционным тестом `TestServer_CreateTrip`.
 
 ### Роль JSON и request DTO
 
@@ -171,6 +171,61 @@ HTTP JSON
 
 `BodyParser` декодирует JSON в request DTO. Handler переводит DTO в команду сервиса; при этом внешнее `availableSeats` становится внутренним `Seats`. Сервис проверяет значения и открывает транзакцию. Доменный use case создаёт `Trip` со статусом `draft`, а repository сохраняет поездку и запись её истории. База возвращает полный `Trip` с `id`, `createdAt` и `updatedAt`. Presenter `newCreateTripResponse` переводит доменную модель в публичный response DTO, после чего Fiber кодирует его в JSON.
 
+### Граница API DTO и service command
+
+`api.CreateTripRequest` не передаётся в service напрямую. Handler явно преобразует его в `service.CreateTripCommand`:
+
+| Тип | Роль | Детали своего слоя |
+|---|---|---|
+| `api.CreateTripRequest` | Вход HTTP-адаптера | JSON-теги, внешнее имя `availableSeats` |
+| `service.CreateTripCommand` | Вход сценария создания | Не зависит от HTTP/JSON, использует внутреннее имя `Seats` |
+
+Такое преобразование сохраняет направление зависимости `api → service`. Если service начнёт принимать тип из package `api`, ему потребуется импортировать `api`, который уже импортирует `service`, и возникнет запрещённый в Go цикл импортов. Отдельная команда также позволяет вызвать один service из другого адаптера, например обработчика очереди или CLI, без создания HTTP DTO.
+
+### Роль `TripService.CreateTrip`
+
+Service координирует выполнение сценария:
+
+1. запоминает время начала операции и готовит результат для service-метрик;
+2. проверяет `CreateTripCommand` до открытия транзакции;
+3. при ошибке валидации возвращает пустой `domain.Trip` и категорию `ErrValidation`, не вызывая transaction, use case и repository;
+4. для валидной команды открывает транзакцию;
+5. переводит command в `domain.CreateTripRequest` и вызывает доменный use case;
+6. при ошибке транзакции или use case помечает результат как internal error и оборачивает исходную ошибку через `%w`;
+7. при успехе возвращает созданный `domain.Trip`.
+
+Таким образом, service отвечает за общую для любых адаптеров валидацию, orchestration, транзакционную границу и метрики операции. HTTP-разбор и формирование HTTP-ответа остаются в package `api`, а создание доменной сущности — в package `domain`.
+
+### Механизмы Go в валидации
+
+| Механизм | Как используется | Существенная деталь |
+|---|---|---|
+| `strings.TrimSpace` | Определяет, состоит ли строка только из пробельных Unicode-символов | Возвращает новую строку; исходное значение команды не обрезается и после успешной проверки сохраняется как было передано |
+| `time.Now` и `Time.After` | Проверяют, что `DepartureTime` строго позже текущего момента | Прошлое, равный момент и zero value `time.Time` не проходят |
+| `errors.Join` | Объединяет sentinel `ErrValidation` и одну конкретную причину | Создаёт дерево ошибок, а не stack trace; текст двух ошибок разделяется переводом строки |
+| `errors.Is` | Ищет `ErrValidation` в дереве обёрнутой ошибки | API узнаёт категорию независимо от конкретной причины и выбирает `400 Bad Request` |
+
+Например:
+
+```go
+err := errors.Join(
+    ErrValidation,
+    errors.New("from_point is required"),
+)
+
+errors.Is(err, ErrValidation) // true
+```
+
+Структурно результат выглядит так:
+
+```text
+joined error
+├── ErrValidation
+└── from_point is required
+```
+
+`errors.Is` ищет конкретное значение или категорию ошибки. Если требуется найти ошибку определённого Go-типа и получить доступ к её полям, для этого предназначен `errors.As`.
+
 ### Успешный ответ
 
 Успех возвращается как `201 Created`, потому что операция создаёт новый ресурс. Пример формы ответа:
@@ -210,13 +265,17 @@ HTTP JSON
 }
 ```
 
-Возможные причины service validation проверяются по порядку:
+Service validation проверяет условия строго по порядку:
 
-1. `driver_id is required`;
-2. `from_point is required`;
-3. `to_point is required`;
-4. `departure_time must be in the future`;
-5. `seats must be greater than zero`.
+| Порядок | Невалидное значение | Причина ошибки |
+|---:|---|---|
+| 1 | `strings.TrimSpace(DriverID) == ""` | `driver_id is required` |
+| 2 | `strings.TrimSpace(FromPoint) == ""` | `from_point is required` |
+| 3 | `strings.TrimSpace(ToPoint) == ""` | `to_point is required` |
+| 4 | `!DepartureTime.After(time.Now())` | `departure_time must be in the future` |
+| 5 | `Seats <= 0` | `seats must be greater than zero` |
+
+Каждый `if` немедленно возвращает результат `errors.Join(ErrValidation, причина)`. Поэтому сообщается только первая обнаруженная причина, а не все нарушения сразу. Например, при пустом `FromPoint` и `Seats = 0` возвращается только `from_point is required`; транзакция и repository не вызываются.
 
 ### Граница тестового покрытия
 
