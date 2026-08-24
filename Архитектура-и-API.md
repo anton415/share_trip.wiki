@@ -122,6 +122,108 @@ flowchart LR
 
 `router.Group("/trip")` добавляет общий префикс к трём вложенным маршрутам. Маршрут определяется одновременно HTTP-методом и путём: например, `GET /trip/create` соответствует параметризованному `GET /trip/:id` со значением `id = "create"`, а не POST-handler создания.
 
+## Создание поездки: `POST /trip/create`
+
+Контракт ниже подтверждён production-кодом на коммите [`07636bb`](https://github.com/anton415/share_trip/tree/07636bb) в рамках [issue #23](https://github.com/anton415/share_trip/issues/23). Успешная ветвь также подтверждена интеграционным тестом `TestServer_CreateTrip`.
+
+### Роль JSON и request DTO
+
+Тело HTTP-запроса передаётся между клиентом и сервером как последовательность байтов. JSON задаёт общий текстовый формат для структурированных данных, а `CreateTripRequest` является DTO на HTTP-границе приложения. JSON-теги связывают внешние имена в `camelCase`, например `driverId`, с полями Go, например `DriverID`.
+
+Для разбора JSON клиент указывает `Content-Type: application/json`. Тело запроса имеет следующий контракт:
+
+| Поле JSON | Тип Go | Проверка |
+|---|---|---|
+| `driverId` | `string` | После `TrimSpace` строка не должна быть пустой; формат UUID не проверяется |
+| `fromPoint` | `string` | После `TrimSpace` строка не должна быть пустой |
+| `toPoint` | `string` | После `TrimSpace` строка не должна быть пустой |
+| `departureTime` | `time.Time` | JSON-строка времени в формате RFC3339; момент должен быть строго позже `time.Now()` |
+| `availableSeats` | `int` | Целое число больше нуля |
+
+Пример корректного тела:
+
+```json
+{
+  "driverId": "d8958b8b-66a7-4d67-80ad-3ffbe796db4f",
+  "fromPoint": "Moscow",
+  "toPoint": "Saint Petersburg",
+  "departureTime": "2099-01-15T09:00:00Z",
+  "availableSeats": 3
+}
+```
+
+### Путь запроса и ответа
+
+```text
+HTTP JSON
+→ Fiber BodyParser
+→ api.CreateTripRequest
+→ service.CreateTripCommand
+→ service validation
+→ domain.CreateTripRequest
+→ domain.Trip со status=draft
+→ PostgreSQL: trips и trip_history
+→ domain.Trip с id и timestamps
+→ newCreateTripResponse
+→ api.CreateTripResponse
+→ HTTP JSON, 201 Created
+```
+
+`BodyParser` декодирует JSON в request DTO. Handler переводит DTO в команду сервиса; при этом внешнее `availableSeats` становится внутренним `Seats`. Сервис проверяет значения и открывает транзакцию. Доменный use case создаёт `Trip` со статусом `draft`, а repository сохраняет поездку и запись её истории. База возвращает полный `Trip` с `id`, `createdAt` и `updatedAt`. Presenter `newCreateTripResponse` переводит доменную модель в публичный response DTO, после чего Fiber кодирует его в JSON.
+
+### Успешный ответ
+
+Успех возвращается как `201 Created`, потому что операция создаёт новый ресурс. Пример формы ответа:
+
+```json
+{
+  "id": "80f4be53-d909-47bd-8a2d-612fd06966c6",
+  "driverId": "d8958b8b-66a7-4d67-80ad-3ffbe796db4f",
+  "fromPoint": "Moscow",
+  "toPoint": "Saint Petersburg",
+  "departureTime": "2099-01-15T09:00:00Z",
+  "availableSeats": 3,
+  "status": "draft",
+  "createdAt": "2026-08-24T08:45:07Z",
+  "updatedAt": "2026-08-24T08:45:07Z"
+}
+```
+
+Поля `driverId`, `fromPoint`, `toPoint`, `departureTime` и `availableSeats` переносятся из запроса. `id`, `status`, `createdAt` и `updatedAt` появляются в результате создания поездки.
+
+### Ошибочные запросы
+
+Синтаксическая корректность JSON и корректность значений проверяются на разных этапах:
+
+| Сценарий | Где запрос прекращает обработку | HTTP-статус | Тело ответа |
+|---|---|---:|---|
+| Сломанный JSON, несовместимый тип или неразбираемое время | `BodyParser` | `400 Bad Request` | `{"code":"VALIDATION_ERROR","message":"invalid request body"}` |
+| JSON разобран, но нарушено правило команды | service validation | `400 Bad Request` | `{"code":"VALIDATION_ERROR","message":"validation error\n<причина>"}` |
+| Непредусмотренная ошибка service/repository/transaction | общий mapper ошибок | `500 Internal Server Error` | `{"code":"INTERNAL_ERROR","message":"internal server error"}` |
+
+Например, тело `{"driverId": }` синтаксически неверно: `BodyParser` возвращает ошибку, поэтому сервис не вызывается. Если корректный JSON не содержит `fromPoint`, `BodyParser` оставляет `request.FromPoint` пустой строкой, а сервис возвращает первую обнаруженную ошибку:
+
+```json
+{
+  "code": "VALIDATION_ERROR",
+  "message": "validation error\nfrom_point is required"
+}
+```
+
+Возможные причины service validation проверяются по порядку:
+
+1. `driver_id is required`;
+2. `from_point is required`;
+3. `to_point is required`;
+4. `departure_time must be in the future`;
+5. `seats must be greater than zero`.
+
+### Граница тестового покрытия
+
+`TestServer_CreateTrip` формирует request DTO, сериализует его через `json.Marshal`, отправляет `POST /trip/create` с `Content-Type: application/json`, проверяет `201 Created`, декодирует response DTO и сравнивает поля. Тест подтверждает успешную ветвь, включая непустые `id`, `createdAt`, `updatedAt` и статус `draft`.
+
+На коммите `07636bb` тесты создания поездки не покрывают сломанный JSON, несовместимые типы, отсутствующие или некорректные значения, ответы `400` и fallback `500`. Эти ветви зафиксированы выше по фактическому production-коду, а не по тестовым сценариям.
+
 ## Подтверждающий код
 
 - [`cmd/sharetrip/main.go`](https://github.com/anton415/share_trip/blob/07636bb/cmd/sharetrip/main.go) — порядок wiring и запуск Fiber.
@@ -130,6 +232,9 @@ flowchart LR
 - [`internal/repositories/trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/repositories/trip.go) — PostgreSQL repository и его метрики.
 - [`internal/service/trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/service/trip.go) и [`transaction.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/service/transaction.go) — orchestration и транзакционная граница.
 - [`internal/api/server.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/server.go) — интерфейсы server и маршруты.
+- [`internal/api/create_trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/create_trip.go) и [`presenter.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/presenter.go) — HTTP DTO, `BodyParser`, преобразование response и статусы создания поездки.
+- [`internal/domain/create_trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/domain/create_trip.go) и [`trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/domain/trip.go) — создание доменной поездки в статусе `draft`.
+- [`internal/api/create_trip_test.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/create_trip_test.go) — интеграционный тест успешного HTTP-контракта создания поездки.
 - [`internal/api/ready.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/ready.go) и [`metrics.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/metrics.go) — readiness и выдача Prometheus metrics.
 - [`internal/api/middleware/correlation.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/middleware/correlation.go) и [`http_metrics_middleware.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/http_metrics_middleware.go) — HTTP middleware.
 
