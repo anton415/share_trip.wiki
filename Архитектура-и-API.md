@@ -2,22 +2,81 @@
 
 Здесь фиксируется проверенное понимание архитектурных границ, API-контрактов и реализованных цепочек выполнения ShareTrip.
 
+## Исправления замечаний ментора: структура и навигация по коду
+
+Состояние ниже проверено 25 августа 2026 года в рабочей копии проекта. Коммит исходного кода намеренно не создавался: его делает владелец репозитория. Проверки `gofmt -l cmd internal`, `go vet ./...`, `go build ./...` и `go test ./... -count=1` завершились успешно, включая интеграционные тесты с PostgreSQL/Testcontainers.
+
+### Четыре основных пакета
+
+Слово «основные» означает архитектурные пакеты приложения, а не запрет на технические пакеты. Поэтому в `internal` выделены четыре основные зоны ответственности:
+
+| Пакет | Ответственность |
+|---|---|
+| `domain` | Доменные сущности, ошибки и бизнес-правила |
+| `api` | HTTP-контракты и обработчики запросов |
+| `repo` | Хранение поездок и outbox-событий в PostgreSQL |
+| `service` | Оркестрация сценариев и транзакционные границы |
+
+Технические обязанности не смешиваются с основными пакетами:
+
+| Пакет | Почему он отдельный |
+|---|---|
+| `config` | Чтение настроек окружения |
+| `db` | Создание и проверка PostgreSQL pool |
+| `middleware` | Сквозная HTTP-обработка: correlation ID и метрики |
+| `observability` | Создание логгера, контекст логов и метрики |
+
+Старые неоднозначные имена устранены: `repositories` переименован в `repo`, а создание логгера перенесено из общего `app` в предметный технический пакет `observability`. Middleware вынесены из `api`, потому что они оборачивают весь HTTP-конвейер и не являются отдельными endpoint-ами. Это решение реализует [#100](https://github.com/anton415/share_trip/issues/100) и [#102](https://github.com/anton415/share_trip/issues/102).
+
+Итоговое дерево верхнего уровня:
+
+```text
+internal/
+├── api/
+├── config/
+├── db/
+├── domain/
+├── middleware/
+├── observability/
+├── repo/
+└── service/
+```
+
+### Один production-обработчик или helper на файл в API
+
+В `internal/api` имя файла теперь прямо отвечает на вопрос, какое действие в нём реализовано. Каждая production-функция или method находится в отдельном файле; DTO конкретного endpoint остаются рядом с его handler, поскольку вместе описывают один HTTP-контракт.
+
+| Файл | Единственное production-действие |
+|---|---|
+| `create_trip.go` | `createTrip` |
+| `get_trip_by_id.go` | `getTripByID` |
+| `move_trip_draft_to_published.go` | `moveTripDraftToPublished` |
+| `ready.go` | `ready` |
+| `metrics_handler.go` | `metricsHandler` |
+| `new_server.go` | `NewServer` |
+| `register_routes.go` | `RegisterRoutes` |
+| `new_create_trip_response.go` | `newCreateTripResponse` |
+| `new_get_trip_by_id_response.go` | `newGetTripByIDResponse` |
+| `write_fiber_service_error.go` | `writeFiberServiceError` |
+
+`server.go` содержит только типы и зависимости сервера, поэтому production-функций в нём нет. Test helpers могут быть сгруппированы: они не являются production API и совместная fixture уменьшает дублирование тестов. Разделение реализует [#107](https://github.com/anton415/share_trip/issues/107) без изменения маршрутов и внешнего HTTP-поведения.
+
 ## Запуск приложения
 
-Карта ниже подтверждена кодом `main` на коммите [`07636bb`](https://github.com/anton415/share_trip/tree/07636bb) в рамках [issue #25](https://github.com/anton415/share_trip/issues/25).
+Базовый порядок запуска был разобран на коммите [`07636bb`](https://github.com/anton415/share_trip/tree/07636bb) в рамках [issue #25](https://github.com/anton415/share_trip/issues/25). Имена пакетов и вызов регистрации маршрутов ниже обновлены по проверенной рабочей копии от 25 августа 2026 года.
 
 ### Порядок выполнения `main`
 
-1. `application.NewLogger()` создаёт JSON-логгер, назначает его логгером по умолчанию и открывает `logs/app.log`.
+1. `observability.NewLogger()` создаёт JSON-логгер, назначает его логгером по умолчанию и открывает `logs/app.log`.
 2. `context.Background()` создаёт корневой контекст запуска.
 3. `db.FromEnv().DSN()` собирает строку подключения, а `db.NewPool(...)` создаёт pool PostgreSQL и сразу проверяет соединение через `Ping`.
 4. `prometheus.NewRegistry()` создаёт отдельный реестр collectors.
-5. `observability.New(registry)` создаёт метрики ShareTrip и регистрирует их вместе с Go/process collectors.
-6. `repositories.NewPostgresTripRepository(pool, appMetrics)` создаёт PostgreSQL-репозиторий поездок.
+5. `metrics.New(registry)` создаёт метрики ShareTrip и регистрирует их вместе с Go/process collectors.
+6. `repo.NewPostgresTripRepository(pool, appMetrics)` создаёт PostgreSQL-репозиторий поездок.
 7. `service.NewTripService(tripRepository, pool, appMetrics)` создаёт сервис поездок и доменный use case.
 8. `api.NewServer(tripService, pool, registry)` создаёт HTTP-адаптер.
 9. `fiber.New()` создаёт HTTP-приложение и маршрутизатор без открытия сетевого порта.
-10. В Fiber последовательно регистрируются correlation middleware, HTTP metrics middleware и маршруты `Server`.
+10. В Fiber последовательно регистрируются `middleware.Correlation`, `middleware.NewHTTPMetricsMiddleware` и маршруты через `server.RegisterRoutes(app)`.
 11. Адрес читается из `HTTP_ADDR`; значение по умолчанию — `:8080`.
 12. `app.Listen(addr)` открывает сетевой адрес и начинает принимать запросы.
 
@@ -39,7 +98,7 @@ flowchart TD
     ENV["DB_* → DSN"] --> POOL["pgxpool.Pool"]
     CTX["startup context"] --> POOL
 
-    REG["prometheus.Registry"] -->|Registerer| METRICS["observability.Metrics"]
+    REG["prometheus.Registry"] -->|Registerer| METRICS["metrics.Metrics"]
 
     POOL --> REPO["PostgresTripRepository"]
     METRICS --> REPO
@@ -91,7 +150,7 @@ flowchart TD
 - Pool закрывается отложенным `pool.Close()` при нормальном возврате из `main`.
 - Ошибка создания логгера или pool завершает запуск до HTTP listener.
 - `NewPool` не только создаёт pool, но и выполняет `Ping` с таймаутом 3 секунды.
-- `observability.New` регистрирует collectors через `MustRegister`; ошибка регистрации приводит к panic.
+- `metrics.New` регистрирует collectors через `MustRegister`; ошибка регистрации приводит к panic.
 - `app.Listen` — единственная точка, после которой приложение принимает сетевые запросы.
 - В `main` нет обработки сигналов и вызова `app.Shutdown`, поэтому явный graceful shutdown не настроен.
 - Вызов `log.Fatal` завершает процесс через `os.Exit(1)`, поэтому зарегистрированные `defer` в этом случае не выполняются.
@@ -121,6 +180,44 @@ flowchart LR
 | `GET` | `/trip/:id` | `getTripByID` | Получить поездку по path parameter `id` |
 
 `router.Group("/trip")` добавляет общий префикс к трём вложенным маршрутам. Маршрут определяется одновременно HTTP-методом и путём: например, `GET /trip/create` соответствует параметризованному `GET /trip/:id` со значением `id = "create"`, а не POST-handler создания.
+
+## Публикация поездки: `POST /trip/publish`
+
+Контракт публикации подтверждён handler `internal/api/move_trip_draft_to_published.go` и интеграционным тестом `internal/api/move_trip_draft_to_published_test.go`. Он фиксирует результат [#99](https://github.com/anton415/share_trip/issues/99).
+
+### Запрос и порядок валидации
+
+```json
+{
+  "tripId": "80f4be53-d909-47bd-8a2d-612fd06966c6",
+  "clientId": "d8958b8b-66a7-4d67-80ad-3ffbe796db4f"
+}
+```
+
+Handler прекращает обработку на первой ошибке и не вызывает service для невалидного входа:
+
+| Порядок | Условие | HTTP-ответ |
+|---:|---|---|
+| 1 | Тело нельзя декодировать как JSON request DTO | `400`, `VALIDATION_ERROR`, `invalid request body` |
+| 2 | `tripId` пустой или состоит из пробелов | `400`, `VALIDATION_ERROR`, `tripId is required` |
+| 3 | `tripId` не разбирается как UUID | `400`, `VALIDATION_ERROR`, `tripId must be a valid UUID` |
+| 4 | `clientId` пустой или состоит из пробелов | `400`, `VALIDATION_ERROR`, `clientId is required` |
+| 5 | `clientId` не разбирается как UUID | `400`, `VALIDATION_ERROR`, `clientId must be a valid UUID` |
+
+Отдельные сообщения важны для клиента: отсутствующее обязательное поле и поле неправильного формата — разные причины ошибки, хотя обе используют статус `400`.
+
+### Результаты сценария
+
+| Условие | Статус | Тело |
+|---|---:|---|
+| Черновик опубликован | `200 OK` | `{"tripId":"<uuid>"}` |
+| Поездка уже опубликована | `204 No Content` | отсутствует |
+| `clientId` не совпадает с водителем | `403 Forbidden` | `{"code":"FORBIDDEN","message":"forbidden"}` |
+| Поездка не найдена | `404 Not Found` | `{"code":"NOT_FOUND","message":"trip not found"}` |
+| Текущий статус не `draft` и не `published` | `409 Conflict` | `{"code":"CONFLICT","message":"trip is not in draft status"}` |
+| Непредусмотренная внутренняя ошибка | `500 Internal Server Error` | `{"code":"INTERNAL_ERROR","message":"internal server error"}` |
+
+`204` не является конфликтом: повторная публикация трактуется как идемпотентный результат без тела. `409` означает другой недопустимый переход состояния. Проверки покрывают malformed JSON, обязательность и UUID обоих идентификаторов, успешную публикацию, `403`, `404`, `409` и повторную публикацию с `204`.
 
 ## Создание поездки: `POST /trip/create`
 
@@ -285,16 +382,18 @@ Service validation проверяет условия строго по поря�
 
 ## Подтверждающий код
 
-- [`cmd/sharetrip/main.go`](https://github.com/anton415/share_trip/blob/07636bb/cmd/sharetrip/main.go) — порядок wiring и запуск Fiber.
-- [`internal/db/postgres.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/db/postgres.go) — конфигурация pool и startup ping.
-- [`internal/observability/metrics/metrics.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/observability/metrics/metrics.go) — создание и регистрация collectors.
-- [`internal/repositories/trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/repositories/trip.go) — PostgreSQL repository и его метрики.
-- [`internal/service/trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/service/trip.go) и [`transaction.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/service/transaction.go) — orchestration и транзакционная граница.
-- [`internal/api/server.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/server.go) — интерфейсы server и маршруты.
-- [`internal/api/create_trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/create_trip.go) и [`presenter.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/presenter.go) — HTTP DTO, `BodyParser`, преобразование response и статусы создания поездки.
-- [`internal/domain/create_trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/domain/create_trip.go) и [`trip.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/domain/trip.go) — создание доменной поездки в статусе `draft`.
-- [`internal/api/create_trip_test.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/create_trip_test.go) — интеграционный тест успешного HTTP-контракта создания поездки.
-- [`internal/api/ready.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/ready.go) и [`metrics.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/metrics.go) — readiness и выдача Prometheus metrics.
-- [`internal/api/middleware/correlation.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/middleware/correlation.go) и [`http_metrics_middleware.go`](https://github.com/anton415/share_trip/blob/07636bb/internal/api/http_metrics_middleware.go) — HTTP middleware.
+Актуальные пути в проверенной рабочей копии перечислены без ссылки на commit: фиксацию исходного кода выполняет владелец репозитория.
+
+- `cmd/sharetrip/main.go` — wiring, подключение middleware и запуск Fiber.
+- `internal/db/postgres.go` — конфигурация pool и startup ping.
+- `internal/observability/logger.go` и `internal/observability/metrics/metrics.go` — логгер и метрики.
+- `internal/repo/trip.go` — PostgreSQL repository и его метрики.
+- `internal/service/trip.go` и `internal/service/transaction.go` — orchestration и транзакционная граница.
+- `internal/api/server.go`, `internal/api/new_server.go` и `internal/api/register_routes.go` — зависимости HTTP-сервера, constructor и маршруты.
+- `internal/api/create_trip.go`, `internal/api/get_trip_by_id.go` и `internal/api/move_trip_draft_to_published.go` — endpoint DTO и handlers.
+- `internal/api/new_create_trip_response.go`, `internal/api/new_get_trip_by_id_response.go` и `internal/api/write_fiber_service_error.go` — преобразования HTTP-ответов.
+- `internal/api/move_trip_draft_to_published_test.go` — интеграционная проверка контракта публикации.
+- `internal/middleware/correlation.go` и `internal/middleware/http_metrics.go` — сквозные HTTP middleware.
+- `internal/middleware/http_metrics_test.go` — проверки шаблонов маршрутов, статусов и bounded label для ненайденных маршрутов.
 
 [[← На главную|Home]]
